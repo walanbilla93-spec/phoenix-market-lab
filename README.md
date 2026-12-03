@@ -1,67 +1,41 @@
-# Phoenix Market Lab — 1.0.0-rc1
+# Phoenix Market Lab V1.1 RC1 — Selective Evidence Collector
 
-**Research only. No order placement, account API keys, leverage, exchange authentication or trading permissions.** This is a standalone replacement workload for the old Orayan compute service, not a modification to Orayan's strategy or database. RC1 is a local-tested initial implementation; live Bybit and constrained Northflank acceptance are pending.
+Research only. Seven Bybit USDT perpetuals (BTC, ETH, SOL, XRP, NEAR, AVAX, WIF); eight timeframes (1m, 3m, 5m, 15m, 30m, 1H, 4H, 1D). Scalp: external 15m/internal 1m & 3m. Day: external 30m & 1H/internal 5m & 15m. 4H and 1D for broader context only. No orders, private exchange credentials, automated trading, dashboard usernames or passwords.
 
-## Start here
+## What changed from RC1/RC1a
+- Historical REST candles warm structural state; they do not create a permanent retrospective event/outcome flood. Old history is initialized in memory and checkpointed in batches. Live collection starts per warmed market rather than waiting for all seven historical downloads. During catch-up, ordinary structural events may be skipped if recognition is more than 180 seconds plus finalization grace after close, or if a candle is REST-repaired instead of timely WS-confirmed. Live liquidation capture works independently of structural warm-up.
+- All existing structure and zone calculations still run: wick sweep/reclaim versus confirmed body-close CHoCH/BOS/MSS, pivots, EQH/EQL, liquidity, FVG/OB/IFVG/breaker, S/R, inducement candidates, range location and HTF state. The durable journal is a **selected observation set**, not an exhaustive detector dump. No new trading gates or entry rules.
+- A durable event has origin, close/confirmation and detected timestamps, relevant levels, market context, flow coverage and opportunity maturity. Context shared by multiple types from the same symbol/timeframe/candle is stored once. Up to 8 related additional same-type/side detections on a candle are represented with details, and the total related count is retained. The first representative is not necessarily the strongest level.
+- Candidate selection: preserve confirmed MSS/CHoCH/BOS/failed/initial breaks and sweeps. Routine pivots/SR creation and EQH/EQL are state-only. 1m/3m journal focuses on structure/sweeps/inducement/stronger absorption (absolute delta ratio >= .35) rather than routine zone and profile noise. 5m/15m delta divergence requires absolute delta ratio >= .35. 5m/15m stacked imbalance/exhaustion are eligible. Profile contact only for previous profiles on 5m/15m; selected value area reclaims/rejections; POC migration on 15m, >=1 ATR within the same complete daily profile. OI shock on 5m/15m is >=1% relative change. Premium/discount transitions on 15m and above. New minor zones narrower than .25 ATR are not journal triggers. Repeated proxy/routine lifecycle events are rate-limited per symbol/frame/type/side (at least 30 min or two bars); they still update detector state. Suppressed count is exposed in health (since checkpointed state, not guaranteed lifetime count). These are initial research policy choices, not validated predictors.
+- The `LIQUIDATION_BURST` trigger is independent: one-minute aggregate of reported position size * bankruptcy price >= USD-equivalent 25,000 (configurable) and >=5x median of last 60 eligible minutes when at least 20 are available; otherwise use absolute floor only. Buy position side = long liquidation, Sell = short. Notional is an estimate using bankruptcy price, not actual executed-price notional. Coverage is `SUBSCRIBED_NOT_RECONCILED`, not proof all events arrived; gaps/partial subscription are unavailable. Per-second counts, long/short bankruptcy notional and min/max bankruptcy price are retained inside selected minute records, not every raw message. Raw burst event attaches known as-of context and does not claim current structure was confirmed.
+- Major structural/sweep/liquidation windows: 15 minutes before / 30 after confirmation. Absorption: 10 before / 15 after. Other observations: 3 before / 5 after. Fixed four-hour 5m control sample: 2 before / 2 after. Controls are recorded whether or not an event coincides; not necessarily quiet-market controls. Windows share compressed minute records by symbol and timestamp. Live minute archives contain delta, CVD, OI/funding samples, sampled book imbalance, liquidation summaries, and developing daily/weekly/session POC/VAH/VAL; the shared event context retains profile nodes and other contextual levels when available. Selected MSS/CHoCH/sweep/absorption/liquidation/stacked-imbalance triggers retain reconciled footprint bins for the last up-to-5 minutes of the event candle. Not the entire pre/post footprint or entire 15m footprint. No invented flow or levels when underlying data is missing.
+- A 45-minute event window can have missing minutes, especially startup/disconnect. Windows report captured count, expected count, pending/elapsed status and missing elapsed minutes. Elapsed is based on finalized flow watermark, not proof of coverage. On restart, missed minutes cannot be recreated just from OHLCV. Historical price chart requests outside cache fetch native Bybit closed OHLCV on demand, with limited in-memory response cache; retrieved data is not permanently stored. Older replay overlays show journal events, not a complete reconstructed zone history; current chart uses active state.
+- Compact JSON export for a filtered page (up to 80 on journal, API max 200), last-24h digest (first 100, total and next offset included), one selected event with decoded evidence and outcomes, and optional full SQLite backup. Full compressed evidence tables can be downloaded as JSONL; not intended for routine AI analysis.
+- Outcomes use event-close reference, not fills. Directional events and fixed controls get 5/10/20 bar outcomes; neutral burst/zone observations do not. Overlapping observations are not independent trades; no trading edge claimed. Routine suppressions cause selection bias. The same-candle SL/TP tie is ambiguous. No simulated orders.
 
-1. Read `SETUP-NORTHFLANK.md` before changing the existing service. Export and preserve Orayan first.
-2. Create a private GitHub repository named `phoenix-market-lab`; upload the files from this folder at repository root (including Dockerfile, src/, public/, and test/). No npm install or build dependencies are required. Do not upload real passwords, tokens or databases.
-3. Deploy using the supplied Dockerfile, set the runtime variables, and mount a persistent volume. Use one replica only. The dashboard requires HTTP Basic auth (username `phoenix`, your password).
-4. Verify the acceptance checklist in `SETUP-NORTHFLANK.md` before treating data as research-grade.
+## Storage policy
 
-## Scope
+| Data | Retention |
+|---|---|
+| 1m OHLCV | 4,320 rolling closed bars per market by default (3 days) |
+| Other OHLCV | 400 closed bars per market/frame (plus unresolved outcome needs or temporary processing backlog) |
+| HTF context | bounded to the same rolling timeframe horizon; event snapshots durable |
+| Flow | 48-hour rolling minute summaries for 1D aggregation, detailed rolling footprint bins for 2 hours |
+| Profile accumulator | current and previous period per market/profile type |
+| Durable event context, compressed evidence, notes, outcomes | until manually archived; never silently deleted to recover space |
+| Diagnostics | latest 500 rows, per kind/market/frame throttled to once/minute |
 
-- Bybit USDT perpetuals BTC, ETH, SOL, XRP, NEAR, AVAX, WIF. Restrict `SYMBOLS` to a subset for staged load validation. No ADA.
-- 1m/3m internal and 15m external (scalp); 5m/15m internal and 30m/1H external (day); 4H/1D context only. No swing-entry strategy, 45m, 2H or 1W candle calculations. Weekly profile/reference liquidity is a contextual aggregation, not a weekly trading timeframe.
-- Bybit native closed candles over REST and WebSocket; immutable candle records and conflicts logged. Defaults: latest 4,320 1m candles and 400 of each other timeframe. Initial REST requests are sequential and paginated. HTF history is native, not inferred from limited 1m history. Historical bars are used to reconstruct price-only events with the actual processing timestamp and `RECONSTRUCTED` label.
-- Trades: base-coin aggressor volume, fixed price-bin trade footprint, delta, continuous-segment CVD, 70% daily/weekly/8-hour UTC session volume profiles, previous profiles, POC/VAL/VAH, heuristic positive-volume HVN/LVN, naked completed-profile POCs. Reject missing or unreconciled flow, log late arrivals. Price-binned trades are accumulated in memory, not written tick by tick. No complete historical raw trade archive. OI/funding from public tickers; liquidations from `allLiquidation`, and sampled REST orderbook imbalance (not an order-by-order or full book history).
-- Structure: confirmed pivots and classifications, wick sweep vs body-close BOS/CHoCH/MSS, failed break, equal levels, previous period levels, dealing ranges, premium/discount, S/R, OB/FVG creation/touch/invalidation, inverse FVG and breaker candidates, possible inducement, profile contacts/VA reclaim/rejection, naked POC touch, price/delta disagreement, absorption/exhaustion candidates, diagonal stacked imbalance. The rules are explicitly provisional research definitions, not claims to detect institutional intent.
-- Events: immutable versioned records with origin, close/confirmation and detection timestamps, HTF context and freshness, candidate external POIs, flow evidence, maturity, reference structural stop and target. Independent 5/10/20 bar outcomes, directional return/MFE/MAE, ambiguous SL/TP ties, personal notes. No entry execution model; no results presented as strategy P&L.
-- Dashboard: mobile overview, custom canvas closed-candle chart, event overlays, historical stepping, journal filters, notes, research comparisons, health, JSONL exports and SQLite backup. Telegram optional single bot/chat, filtered live event types and markets with retry. Historical events do not send alerts.
+Default database budget 1,000 MiB. Collection pauses at 92% of configured DB budget, <150 MiB filesystem free, or >440 MiB process RSS. Periodic WAL truncation and incremental vacuum reduce overhead. This is a guard, not an absolute guarantee against sudden writes or other services filling the volume. Health shows database, WAL, SHM, free filesystem space, observed growth rate, structure lag, rolling flow and saved evidence counts. Rate can fluctuate with backfill/WAL. Archive before reaching the limit; no auto-delete of research records. Overlapping event windows can still cover much of an active day, so long-term retention must be measured on Northflank.
 
-## Local demo (optional)
+## Run locally
+Node.js >=22.13 with built-in SQLite; no external npm dependencies. `npm test` (20 tests). `DEMO_MODE=1 DATA_DIR=./demo-v11 PORT=3000 npm start` serves local demo. Demo and live must not share a directory. `node tools/storage-benchmark.js 6` executes a deterministic synthetic six-hour seven-market test; results are not a Northflank sizing guarantee. See VERIFICATION.md.
 
-Requires Node >=22.13, tested on 22.16. Node's SQLite module emits an experimental-feature warning in this version; this is expected. Do not use demo storage for production.
+## Deployment
+See SETUP-NORTHFLANK.md. New `DATA_DIR=/data/phoenix-market-lab-v11` is required to keep legacy V1.0 evidence intact. Never overwrite the old SQLite database. The application refuses legacy/unrecognized DB files. Dashboard is unauthenticated by explicit request: anyone with the public URL can view data, export backups and change notes. Do not store secrets or sensitive notes. Public API only. Optional Telegram requires separate secret runtime environment variables and is unverified on real server.
 
-macOS/Linux:
-```
-npm test
-DEMO_MODE=1 SYMBOLS=BTCUSDT DATA_DIR=./demo-data PORT=3000 npm start
-```
-PowerShell:
-```
-npm test
-$env:DEMO_MODE='1'
-$env:SYMBOLS='BTCUSDT'
-$env:DATA_DIR='./demo-data'
-$env:PORT='3000'
-npm start
-```
-Open http://localhost:3000. Demo bars are synthetic and independent across timeframes, deliberately not evidence of a trading edge. Demo without password binds to localhost only.
-
-## File map
-
-`src/config.js` — scope, config and provisional detector parameters. `src/feed.js` — public Bybit REST and WebSocket. `src/flow.js` — trade accumulation, reconciliation and profiles. `src/structure.js` — causal structure and zone lifecycle. `src/research.js` — event snapshots and outcomes. `src/db.js` — SQLite persistence. `src/main.js` — HTTP, scheduler, health, Telegram and exports. `public/` — frontend. `test/core.test.js` — local fixtures.
-
-## Known limitations / release boundary
-
-- RC1 is not a finished parity clone of Phoenix Fusion or a replacement for MMT. Anchored/custom visible-range volume profiles, full historical footprint reconstruction, precise in-zone absorption, deep book replay, SMT, automatic POI ranking, custom multi-event sequence queries, Telegram bot-per-coin routing and cloud archival are deferred. Single-bar absorption/exhaustion and heuristic inducement are candidates only. HTF POI lookup is among at most 16 nearby active zones saved per external snapshot. Active zones and pools have a 100-item per-frame cap; cap events indicate lost active tracking, while previous journal entries remain.
-- OHLCV cannot recover missing taker side or intrabar order. Public trade data is eligible for flow only if continuously subscribed across the minute and reconciled to native candle volume and turnover within tolerances. Reconciliation is not a proof of perfect completeness; late messages are logged rather than editing confirmed records. Ticker/book/liq fields have independent coverage limitations. The first partial day/week/session is marked partial. Historical chart overlays show only formations in the displayed window; no future candle is included, but replay is reconstructed candle-close evidence, not the actual historical feed arrival sequence.
-- Collector startup and processing can be behind the latest closed candle. Confirmed event timestamps differ from detection timestamps; a delayed/rest observation is reconstructed. HTF freshness is explicit. A missing candle resets structure; late candle repair does not retroactively rewrite detector events. Reference level and zone caps are intentional resource safeguards. Inspect gaps and exclude questionable intervals from research.
-- Data retention targets are not capacity guarantees. With 7 markets, event evidence and footprint bins may consume substantial disk. Default 30-day footprint bins / 365-day candles are rolling retention; export before they expire. Flow summaries, events, profiles and notes are not silently deleted. SQLite can reuse freed pages without shrinking file size. The configured disk limit measures only this database + WAL/SHM, not other volume files. The 92% disk threshold or 440 MB RSS pauses collection; the dashboard remains available. Review before restart (it does not automatically resume).
-- No live API availability/throughput guarantee or Northflank Docker build was possible in the local test environment. Actual p95, RAM, storage growth, connection gaps and event delays must be checked on deployment. Browser automation against local URL was blocked by the environment; HTTP/API and JS syntax checks were completed, but the rendered dashboard remains to be verified on your device.
-- App has one username/password and is intended for personal use behind HTTPS, not public multi-user hosting. Never expose unauthenticated live routes; `/health` and `/ready` only disclose small service status responses. Keep the repo private, rotate any leaked secrets.
-
-## Detector parameter changes
-
-Default pivot left/right=2, MSS body >= prior Wilder-style ATR x1.0, EQ tolerance 0.15 ATR, S/R half-width 0.2 ATR, absorption disagreement 0.2 delta ratio, stacked imbalance 3:1, sweep research window 12 bars. These are initial chosen heuristics, not confirmed class rules. Environment parameters `PIVOT_BARS`, `MSS_BODY_ATR`, `EQ_TOL_ATR`, `SR_WIDTH_ATR`, `ABS_DELTA_RATIO`, `IMBALANCE_RATIO`, `SWEEP_LOOKBACK_BARS` can be changed only with a new DATA_DIR (or a deliberate versioned migration). The app refuses to mix detector configurations in one database. Bin size is persisted from instrument tick and initial price; changing `BIN_BPS` does not silently rebin existing symbols.
-
-## References
+## Bybit references
 - https://bybit-exchange.github.io/docs/v5/market/kline
 - https://bybit-exchange.github.io/docs/v5/websocket/public/kline
-- https://bybit-exchange.github.io/docs/v5/websocket/public/trade
 - https://bybit-exchange.github.io/docs/v5/websocket/public/all-liquidation
-- https://bybit-exchange.github.io/docs/v5/websocket/public/ticker
-- https://bybit-exchange.github.io/docs/v5/market/orderbook
-- https://northflank.com/docs/v1/application/build/build-with-a-dockerfile
-- https://northflank.com/docs/v1/application/databases-and-persistence/add-a-volume
+
+Order book is periodic REST depth sampling, not full continuous L2 history. OI is a sampled ticker value, not guaranteed tick-by-tick. Custom anchored profiles, full historical footprint, precise in-zone absorption and advanced multi-event sequence query engine remain deferred. Native long-duration feed, sustained server CPU/RSS, Telegram, real historical retrieval and browser rendering require deployment verification. This is a release candidate.

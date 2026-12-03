@@ -1,1 +1,1 @@
-{"name":"phoenix-market-lab","version":"1.0.0-rc1","private":true,"type":"module","engines":{"node":">=22.13.0"},"scripts":{"start":"node src/main.js","test":"node --test"}}
+{"name":"phoenix-market-lab","version":"1.1.0-rc1","private":true,"type":"module","engines":{"node":">=22.13.0"},"scripts":{"start":"node src/main.js","test":"node --test"}}

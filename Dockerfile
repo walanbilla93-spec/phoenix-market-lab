@@ -3,6 +3,6 @@ WORKDIR /app
 COPY package.json ./
 COPY src ./src
 COPY public ./public
-ENV NODE_ENV=production PORT=3000 DATA_DIR=/data NODE_OPTIONS=--max-old-space-size=256
+ENV NODE_ENV=production PORT=3000 DATA_DIR=/data/phoenix-market-lab-v11 NODE_OPTIONS=--max-old-space-size=256
 EXPOSE 3000
 CMD ["node","src/main.js"]
