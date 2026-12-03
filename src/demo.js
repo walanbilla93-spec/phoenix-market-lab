@@ -1,0 +1,2 @@
+import {TF,ms,floor} from './config.js';
+export function seed(db,cfg){if(db.get('SELECT count(*) n FROM candles').n)return;const now=Date.now();for(const [i,s] of cfg.symbols.entries()){const base=[100000,3300,150,2,4,35,1][i];for(const t of TF){const n=t==='1'?600:150,begin=floor(now,t)-n*ms(t);db.tx(()=>{for(let j=0;j<n;j++){const f=k=>base*(1+.02*Math.sin(k/8)+.009*Math.sin(k/2.1)+k*.00002),o=f(j),c=f(j+1),h=Math.max(o,c)+base*.0015,l=Math.min(o,c)-base*.0015,v=100+20*Math.sin(j);db.putBar(s,t,{ts:begin+j*ms(t),o,h,l,c,v,q:v*(o+c)/2},now,'DEMO');}});}}}
