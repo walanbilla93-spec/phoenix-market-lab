@@ -1,6 +1,6 @@
 // New journal policy and schema; V1.0 data is archived separately.
 export const VERSION='1.1.0-rc1';
-export const APP_VERSION='1.2.0-rc1';
+export const APP_VERSION='1.3.0-shadow.1';
 export const SYMBOLS=['BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT','NEARUSDT','AVAXUSDT','WIFUSDT'];
 export const TF=['1','3','5','15','30','60','240','D'];
 export const MIN=60000;
