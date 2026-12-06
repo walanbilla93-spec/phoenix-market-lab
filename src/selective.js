@@ -20,7 +20,8 @@ export function selectEvents(out,st,b,t,summary,config){
   if(e.type==='ZONE_TRANSITION'&&!['15','30','60','240','D'].includes(t))keep=false;
   if(z&&e.type.endsWith('_CREATED')&&summary.atr>0&&(z.hi-z.lo)<.25*summary.atr)keep=false;
   // Coalesce repeated proxy/lifecycle observations into a time episode; never veto a new MSS or a sweep.
-  const cooldown=flowLike?Math.max(30*MIN,2*ms(t)):!major?Math.max(30*MIN,2*ms(t)):0;
+  const routineMicro=config.captureRevision===2&&micro&&['BOS','INITIAL_BREAK','FAILED_BREAK'].includes(e.type);
+  const cooldown=routineMicro?10*MIN:flowLike?Math.max(30*MIN,2*ms(t)):!major?Math.max(30*MIN,2*ms(t)):0;
   if(cooldown&&last[key]!=null&&at-last[key]<cooldown)keep=false;
   if(!keep){suppressed++;continue;}
   const g=groups.get(key);if(g){g.detail.relatedCount++;if(g.detail.related.length<8)g.detail.related.push(e.detail);suppressed++;}else groups.set(key,{...e,detail:{...e.detail,relatedCount:1,related:[]}});
@@ -31,11 +32,29 @@ export function selectEvents(out,st,b,t,summary,config){
 export function packFlow(row){return gzipSync(JSON.stringify(row),{level:3}).toString('base64');}
 export function unpackFlow(payload){return JSON.parse(gunzipSync(Buffer.from(payload,'base64')).toString());}
 export function saveEvidence(db,s,from,to){const rows=db.all('SELECT * FROM flow WHERE s=? AND ts>=? AND ts<? AND NOT EXISTS(SELECT 1 FROM evidence_minutes e WHERE e.s=flow.s AND e.ts=flow.ts) ORDER BY ts',s,from,to);for(const row of rows){const meta=JSON.parse(row.meta);meta.profiles=Object.fromEntries(Object.entries(meta.profiles||{}).filter(([k,p])=>['DAY','WEEK','SESSION'].includes(k)&&p).map(([k,p])=>[k,{poc:p.poc,val:p.val,vah:p.vah,coverage:p.coverage,start:p.start,asof:p.asof,step:p.step}]));meta.footprintRetention='SUMMARY_ONLY';db.run('INSERT OR IGNORE INTO evidence_minutes VALUES(?,?,?)',s,row.ts,packFlow({...row,bins:'[]',meta:JSON.stringify(meta)}));}return rows.length;}
-export function registerWindow(db,e,config){const at=e.data.confirmedAt,major=['MSS','CHOCH','FAILED_BREAK','SWEEP_RECLAIM','LIQUIDATION_BURST'].includes(e.type),abs=e.type==='ABSORPTION_CANDIDATE',from=at-(major?config.preMinutes:abs?10:e.type==='CONTROL_SAMPLE'?2:3)*MIN,to=at+(major?config.postMinutes:abs?15:e.type==='CONTROL_SAMPLE'?2:5)*MIN;db.run('INSERT OR IGNORE INTO evidence_windows VALUES(?,?,?,?)',e.id,e.s,from,to);saveEvidence(db,e.s,from,to);
+export function registerWindow(db,e,config){if(config.captureRevision===2)return registerSelectiveV2(db,e);const at=e.data.confirmedAt,major=['MSS','CHOCH','FAILED_BREAK','SWEEP_RECLAIM','LIQUIDATION_BURST'].includes(e.type),abs=e.type==='ABSORPTION_CANDIDATE',from=at-(major?config.preMinutes:abs?10:e.type==='CONTROL_SAMPLE'?2:3)*MIN,to=at+(major?config.postMinutes:abs?15:e.type==='CONTROL_SAMPLE'?2:5)*MIN;db.run('INSERT OR IGNORE INTO evidence_windows VALUES(?,?,?,?)',e.id,e.s,from,to);saveEvidence(db,e.s,from,to);
  // Retain true price bins only for the triggering closed candle (up to 15 minutes).
  if(['MSS','CHOCH','SWEEP_RECLAIM','ABSORPTION_CANDIDATE','LIQUIDATION_BURST','STACKED_IMBALANCE'].includes(e.type)){
   const begin=at-Math.min(5,ms(e.t)/MIN)*MIN;for(const r of db.all("SELECT ts,bins FROM flow WHERE s=? AND ts>=? AND ts<? AND quality='RECONCILED' AND bins!='[]'",e.s,begin,at))db.run('INSERT OR IGNORE INTO evidence_footprints VALUES(?,?,?)',e.s,r.ts,packFlow(JSON.parse(r.bins)));
  }}
+
+// V2 keeps events searchable, but only selected anchors get durable minute evidence.
+// All captured nonzero liquidation minutes are archived independently (see flow.js).
+export function evidencePlan(e){
+ const micro=['1','3'].includes(e.t),near=e.data.externalPois?.some(z=>z.distanceATR!=null&&z.distanceATR<=.5||z.touch),type=e.type;
+ if(type==='LIQUIDATION_BURST')return {pre:3,post:5,bins:false};
+ if(type==='MSS')return {pre:3,post:5,bins:true};
+ if(type==='ABSORPTION_CANDIDATE')return {pre:2,post:3,bins:true};
+ if(type==='CONTROL_SAMPLE')return {pre:1,post:1,bins:false};
+ if(type==='SWEEP_RECLAIM'&&(!micro||near))return {pre:1,post:2,bins:false};
+ if(['EXHAUSTION_CANDIDATE','FAILED_BREAK','CHOCH','INDUCEMENT_CANDIDATE','OI_SHOCK','VALUE_AREA_REJECTION','VALUE_AREA_RECLAIM'].includes(type)&&(!micro||near))return {pre:1,post:2,bins:false};
+ return null;
+}
+function registerSelectiveV2(db,e){const plan=evidencePlan(e);if(!plan)return;const at=e.data.confirmedAt,from=at-plan.pre*MIN,to=at+plan.post*MIN;db.run('INSERT OR IGNORE INTO evidence_windows VALUES(?,?,?,?)',e.id,e.s,from,to);saveEvidence(db,e.s,from,to);
+ if(plan.bins)for(const r of db.all("SELECT ts,bins FROM flow WHERE s=? AND ts>=? AND ts<? AND quality='RECONCILED' AND bins!='[]'",e.s,at-Math.min(3,ms(e.t)/MIN)*MIN,at))db.run('INSERT OR IGNORE INTO evidence_footprints VALUES(?,?,?)',e.s,r.ts,packFlow(JSON.parse(r.bins)));
+}
+export function archiveLiquidations(db,s,ts,lm){if(!lm||!(lm.count>0))return;db.run('INSERT OR IGNORE INTO liquidation_archive VALUES(?,?,?)',s,ts,packFlow(lm));}
+
 export function captureLiquidation(db,s,b,meta,config,detected=Date.now()){
  const lm=meta.liquidation;if(!lm||lm.coverage!=='SUBSCRIBED_NOT_RECONCILED'||lm.notional<config.liqMinUSD)return false;
  const prior=db.all('SELECT meta FROM flow WHERE s=? AND ts>=? AND ts<?',s,b.ts-60*MIN,b.ts).map(r=>JSON.parse(r.meta).liquidation).filter(x=>x?.coverage==='SUBSCRIBED_NOT_RECONCILED').map(x=>x.notional).sort((a,b)=>a-b),median=prior.length?prior[Math.floor(prior.length/2)]:null;

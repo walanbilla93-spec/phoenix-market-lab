@@ -13,7 +13,7 @@ export function advance(st,b,t,flow=null){
  // Existing known liquidity only. A wick through and close back is a sweep, not a bias change.
  for(const l of st.levels){if(l.broken)continue;const up=l.side==='UP',cross=up?b.h>l.p:b.l<l.p,closed=up?b.c>l.p:b.c<l.p;if(!cross)continue;
   if(closed){l.broken=true;emit('LIQUIDITY_ACCEPTED',l.side,l.p,{id:l.id,origin:l.origin});}
-  else if(!l.swept){l.swept=true;const side=up?'DOWN':'UP';st.lastSweep={side,at,level:l.p,extreme:up?b.h:b.l,id:l.id};emit('SWEEP_RECLAIM',side,l.p,{id:l.id,origin:l.origin,extreme:st.lastSweep.extreme,liquidityKind:l.id.split(':')[0],scope:(l.id===oldHigh?.id||l.id===oldLow?.id)?'CURRENT_SWING':'OLDER_OR_EQUAL'});}
+  else if(!l.swept){l.swept=true;const side=up?'DOWN':'UP';st.lastSweep={side,at,level:l.p,close:b.c,extreme:up?b.h:b.l,id:l.id};(st.lastSweeps??={})[side]={...st.lastSweep};emit('SWEEP_RECLAIM',side,l.p,{id:l.id,origin:l.origin,extreme:st.lastSweep.extreme,liquidityKind:l.id.split(':')[0],scope:(l.id===oldHigh?.id||l.id===oldLow?.id)?'CURRENT_SWING':'OLDER_OR_EQUAL'});}
  }
  for(const z of [...st.zones]){if(z.invalid)continue;const hit=b.h>=z.lo&&b.l<=z.hi,invalid=z.side==='UP'?b.c<z.lo:b.c>z.hi;
   if(invalid){z.invalid=true;emit(`${z.kind}_INVALIDATED`,z.side,z.side==='UP'?z.lo:z.hi,{zone:{...z}});if(['OB','FVG'].includes(z.kind))zone(z.kind==='OB'?'BREAKER':'IFVG',z.side==='UP'?'DOWN':'UP',z.lo,z.hi,b.ts);}
