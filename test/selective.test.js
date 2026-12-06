@@ -1,6 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join} from 'node:path';
-import {cfg,MIN,ms,TF,floor} from '../src/config.js';import {Store} from '../src/db.js';import {Flow} from '../src/flow.js';import {Research} from '../src/research.js';import {selectEvents,evidenceFor,prune,archivedFlow} from '../src/selective.js';
+import {cfg as baseCfg,MIN,ms,TF,floor} from '../src/config.js';import {Store} from '../src/db.js';import {Flow} from '../src/flow.js';import {Research} from '../src/research.js';import {selectEvents,evidenceFor,prune,archivedFlow} from '../src/selective.js';
+const cfg={...baseCfg,captureRevision:1};
 const S='BTCUSDT',T=Date.UTC(2026,0,5),withDB=fn=>{const dir=mkdtempSync(join(tmpdir(),'phoenix-v11-test-'));const db=new Store(dir);try{fn(db,dir)}finally{db.close();rmSync(dir,{recursive:true,force:true})}};
 const bar=ts=>({ts,o:100,h:101,l:99,c:100,v:1,q:100});
 const ev=(id,at,type='MSS',side='UP',t='5')=>({id,s:S,t,ts:at-ms(t),detected:at+25000,type,side,price:100,source:'LIVE',data:{confirmedAt:at,originAt:at-ms(t),level:100,structure:{bias:'UP'},context:{15:{bias:'UP'}},flow:{quality:'RECONCILED'},bar:{c:100},maturity:{barsSinceSweep:2},warm:true,sl:98,tp:104}});
