@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {statfsSync} from 'node:fs';
 import {performance} from 'node:perf_hooks';
 import {TF,MIN,ms,validBar} from './config.js';
 import {profileStarts} from './flow.js';
@@ -6,9 +7,10 @@ import {structureState,structureSettings,structureClose} from './fusion-structur
 import {flowState,flowClose,flowSettings,rawFrames} from './fusion-flow.js';
 import {exhaustionState,exhaustionClose,exhaustionFrames,exhaustionSettings} from './fusion-exhaustion.js';
 import {localState,localClose,localSettings} from './fusion-absorption.js';
+import {ENGINE,LEGACY_ENGINE,SCRIPT_SHA,VERSIONS,JOURNAL_SCHEMA,retention,controlAt,encode,encodeJSON,
+  checkpointOverhead,eventCost,contextCost,account,observationId,priorContext,evidenceContext,shadowPage} from './fusion-journal.js';
 
-export const ENGINE = 'phoenix-fusion-0.8.1-shadow.1';
-const SCRIPT_SHA = 'b17f203589524d0de664689344cfd481174b854b4de77f7fafb9f44f80eb2dee';
+export {ENGINE};
 const MAX_FOOTPRINT_ROWS = 2048;
 const FRAME_LOOKBACK = 400;
 export const SHADOW_SETTINGS = Object.freeze({structure:structureSettings,flow:flowSettings,
@@ -40,7 +42,7 @@ const SCHEMA = `
     PRIMARY KEY(version,symbol,frame,confirmed_at,id)
   ) WITHOUT ROWID;
 `;
-const budgetBytes = (cfg) => Math.floor(Math.min(64,cfg.diskMB*.08)*1048576);
+const MiB=1048576;
 
 const WINDOW_SQL = `SELECT ts,buy,sell,turnover,quality,reason,bins
   FROM flow WHERE s=? AND ts>=? AND ts<? ORDER BY ts LIMIT 60`;
@@ -134,22 +136,86 @@ function initial(t) {
     exhaustion:exhaustionFrames[t] ? exhaustionState() : null};
 }
 
+function interrupted(state,emit) {
+  const local=state.local?.pending;
+  if (local) emit('local_absorption','coverage_interrupted',{
+    originAt:local.originAt,startedAt:local.started,supportedAt:local.supported,
+    lo:local.zone.lo,hi:local.zone.hi,side:-local.side,poi:local.zone.kind,
+    referenceAt:local.zone.confirmedAt??null,reason:'Prior input quarantined',
+  },'BYBIT_FLOW_QUALITY');
+  for (const [side,p] of Object.entries(state.exhaustion?.pending??{})) {
+    emit('exhaustion','coverage_interrupted',{...p,side:Number(side),lo:p.pivot,hi:p.pivot,
+      reason:'Prior input quarantined'},'BYBIT_FLOW_QUALITY');
+  }
+  if (state.flow) flowLifecycle({traps:state.flow.traps,auction:state.flow.auction},
+    flowState(),null,0,(f,z,d)=>emit(f,z,d,'BYBIT_FLOW_QUALITY'),new Map());
+}
+
+function flowLifecycle(previous,next,b,width,emit,emissions) {
+  const interrupted=!b||b.ts!==previous.last+width;
+  const observed=(family,stage,originAt,side)=>[...emissions.values()].some(e=>
+    e.family===family&&e.stage===stage&&e.originAt===originAt&&e.side===side);
+  for (const side of [1,-1]) {
+    const p=previous.traps[side], n=next.traps[side];
+    if (!p&&n) emit('trapped_trader','candidate',{...n,side:-side,lo:n.price,hi:n.price});
+    if (p&&p!==n&&!observed('trapped_trader','delayed',p.originAt,-side)) {
+      emit('trapped_trader',interrupted?'coverage_interrupted':'unconfirmed',
+        {...p,side:-side,lo:p.price,hi:p.price});
+    }
+  }
+  const p=previous.auction,n=next.auction;
+  const fields=a=>({originAt:a.originAt,startAt:a.startAt,referenceAt:a.frozen.at,
+    lo:a.frozen.lo,hi:a.frozen.hi,side:-a.attack,outside:a.outside,strength:a.depth});
+  if (n&&p!==n) emit('auction','candidate',fields(n));
+  if (p&&p!==n&&!observed('auction','failed',p.originAt,-p.attack)) {
+    emit('auction',interrupted?'coverage_interrupted':'unconfirmed',fields(p));
+  }
+}
+
 export class FusionShadow {
   constructor(db,cfg) {
     this.db=db; this.cfg=cfg; this.status='DISABLED'; this.error=null; this.throttle=null; this.nextFrame=new Map();
-    this.budget=budgetBytes(cfg);
+    this.budget=Math.floor((cfg.shadowJournalMiB??Math.min(64,cfg.diskMB*.08))*MiB);
+    this.checkpointBudget=Math.floor((cfg.shadowCheckpointMiB??Math.min(16,cfg.diskMB*.02))*MiB);
+    this.physicalBudget=Math.floor(cfg.diskMB*.85*MiB);
+    this.samples=[];
+    this.checkpointBytes=0;
   }
 
   start(now=Date.now()) {
     try {
+      const db=this.db;
+      const exists = name => db.get("SELECT 1 present FROM sqlite_master WHERE type='table' AND name=?",name);
+      const readRun = version => db.get('SELECT * FROM fusion_shadow_runs WHERE version=?',version);
       if (this.cfg.fusionShadow) {
-        this.db.db.exec(SCHEMA);
-        this.db.run('INSERT OR IGNORE INTO fusion_shadow_runs(version,settings,capture_from) VALUES(?,?,?)',
-          ENGINE,SETTINGS_ID,now);
-      } else if (!this.db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='fusion_shadow_runs'")) return;
-      this.run = this.db.get('SELECT * FROM fusion_shadow_runs WHERE version=?',ENGINE);
-      if (this.run && this.run.settings !== SETTINGS_ID) throw Error('Shadow settings differ from the stored revision');
-      if (this.cfg.fusionShadow) this.status = this.run.budget_stop ? 'BUDGET_REACHED' : 'ACTIVE';
+        db.tx(()=>{
+          db.db.exec(SCHEMA+JOURNAL_SCHEMA);
+          const legacy=readRun(LEGACY_ENGINE);
+          if (!readRun(ENGINE)) {
+            if (legacy && legacy.settings!==SETTINGS_ID) throw Error('Shadow.1 settings differ from the implemented defaults');
+            db.run('INSERT INTO fusion_shadow_runs(version,settings,capture_from) VALUES(?,?,?)',
+              ENGINE,SETTINGS_ID,legacy?.capture_from??now);
+            db.run('INSERT INTO fusion_shadow_state SELECT ?,symbol,frame,last,data FROM fusion_shadow_state WHERE version=?',
+              ENGINE,LEGACY_ENGINE);
+            db.run('INSERT INTO fusion_shadow_metadata VALUES(?,?)',ENGINE,
+              JSON.stringify({...VERSIONS,settingsId:SETTINGS_ID,settings:SHADOW_SETTINGS,startedAt:now}));
+          }
+          const run=readRun(ENGINE);
+          const meta=db.get('SELECT data FROM fusion_shadow_metadata WHERE version=?',ENGINE);
+          if (run.settings!==SETTINGS_ID || JSON.parse(meta.data).implementationSha256!==VERSIONS.implementationSha256) {
+            throw Error('Shadow.2 implementation or settings fingerprint changed');
+          }
+        });
+      } else if (!exists('fusion_shadow_runs')) return;
+      this.hasTables=true;
+      this.hasJournal=!!exists('fusion_shadow_metadata');
+      this.run=readRun(ENGINE);
+      this.legacy=readRun(LEGACY_ENGINE);
+      this.metadata=this.hasJournal && JSON.parse(db.get('SELECT data FROM fusion_shadow_metadata WHERE version=?',ENGINE)?.data??'null');
+      this.checkpointBytes=db.get(`SELECT coalesce(sum(length(CAST(data AS BLOB))+?),0) bytes
+        FROM fusion_shadow_state WHERE version=?`,checkpointOverhead,ENGINE).bytes;
+      if (this.cfg.fusionShadow) this.status='ACTIVE';
+      this.sampleStorage(now);
     } catch (e) {
       this.fail(e);
     }
@@ -162,23 +228,49 @@ export class FusionShadow {
   }
 
   health() {
+    const db=this.db, first=this.samples[0], last=this.samples.at(-1);
+    const elapsed=last&&first ? last.at-first.at : 0;
+    const rate = key => elapsed>=10*MIN ? (last[key]-first[key])*3600000/elapsed : null;
+    const categories=this.hasJournal ? db.all('SELECT * FROM fusion_shadow_accounting ORDER BY category') : [];
+    const gaps=this.hasJournal ? db.get(`SELECT count(*) total,coalesce(sum(resumed_at IS NULL),0) open,
+      coalesce(sum(dropped),0) dropped FROM fusion_shadow_gaps`) : null;
     return {engine:ENGINE,sourceScriptSha256:SCRIPT_SHA,settingsId:SETTINGS_ID,
       status:this.status,error:this.error,throttle:this.throttle,captureFrom:this.run?.capture_from ?? null,
-      budgetBytes:this.budget,budgetUsed:this.run?.budget_used ?? 0,settings:SHADOW_SETTINGS,limits:LIMITS};
+      budgetBytes:this.budget,budgetUsed:this.run?.budget_used ?? 0,
+      recordingStatus:this.status==='ACTIVE' ?
+        (this.run.budget_stop||this.run.budget_used>=this.budget ? 'BUDGET_REACHED' : this.throttle ? 'THROTTLED' : 'RECORDING') : this.status,
+      checkpointBudgetBytes:this.checkpointBudget,checkpointUsedBytes:this.checkpointBytes,
+      physicalShadowThrottleBytes:this.physicalBudget,physicalUsedBytes:db.size(),physicalFreeReserveBytes:200*MiB,
+      growthWindowMinutes:elapsed/MIN,growthBytesPerHour:{journal:rate('journal'),checkpoint:rate('checkpoint'),physical:rate('physical')},
+      legacyJournal:{chargedBytes:this.legacy?.budget_used??0,budgetReached:!!this.legacy?.budget_stop},
+      categories,gaps,metadata:this.metadata??VERSIONS,settings:SHADOW_SETTINGS,limits:LIMITS};
+  }
+
+  sampleStorage(now=Date.now()) {
+    this.samples.push({at:now,journal:this.run?.budget_used??0,checkpoint:this.checkpointBytes,physical:this.db.size()});
+    while (this.samples.length>61 || this.samples[0].at<now-60*MIN) this.samples.shift();
+  }
+
+  export(symbol,frame,options) {
+    return this.hasTables ? shadowPage(this.db,symbol,frame,options) : {rows:[],nextCursor:null};
+  }
+
+  gaps(symbol,frame,from=0,to=Number.MAX_SAFE_INTEGER,before=Number.MAX_SAFE_INTEGER) {
+    if (!this.hasJournal) return {rows:[],nextBefore:null};
+    const rows=this.db.all(`SELECT * FROM fusion_shadow_gaps WHERE symbol=? AND frame=?
+      AND through_at>=? AND from_at<=? AND from_at<? ORDER BY from_at DESC,reason LIMIT 201`,
+    symbol,frame,from,to,before);
+    if (rows.length<=200) return {rows,nextBefore:null};
+    // A capacity gap and a source gap may share a timestamp. Keep their boundary together.
+    const nextBefore=rows[200].from_at+1;
+    return {rows:rows.filter(r=>r.from_at>=nextBefore),nextBefore};
   }
 
   report(symbol,frame,limit,before=null) {
-    const state = this.run && this.db.get('SELECT data,last FROM fusion_shadow_state WHERE version=? AND symbol=? AND frame=?',
-      ENGINE,symbol,frame);
-    const rows = this.run ? this.db.all(`SELECT id,confirmed_at,detected_at,candle_open,data
-      FROM fusion_shadow_events WHERE version=? AND symbol=? AND frame=? AND (confirmed_at,id)<(?,?)
-      ORDER BY confirmed_at DESC,id DESC LIMIT ?`,
-      ENGINE,symbol,frame,before?.at ?? Number.MAX_SAFE_INTEGER,before?.id ?? '',limit+1)
-      .map(r=>({id:r.id,confirmedAt:r.confirmed_at,detectedAt:r.detected_at,
-        candleOpen:r.candle_open,...JSON.parse(r.data)})) : [];
-    const more=rows.length>limit;
-    if (more) rows.pop();
-    const last=rows.at(-1);
+    const state = this.hasTables && this.db.get(`SELECT data,last,version FROM fusion_shadow_state
+      WHERE version IN (?,?) AND symbol=? AND frame=? ORDER BY version DESC LIMIT 1`,
+    ENGINE,LEGACY_ENGINE,symbol,frame);
+    const page=this.export(symbol,frame,{limit,before});
     let knownConflict = null;
     if (state) {
       const start = state.last-(SHADOW_SETTINGS.warmupBars[frame==='1' ? 'minute' : 'other']-1)*ms(frame);
@@ -186,7 +278,8 @@ export class FusionShadow {
         symbol,frame,start,state.last).ts;
     }
     const shared=state ? this.marketContext(symbol,state.last+ms(frame)) : null;
-    return {...this.health(),symbol,frame,state:state ? snapshot(JSON.parse(state.data)) : null,sharedBybitContext:shared,knownConflict,rows,nextCursor:more ? last.confirmedAt+'-'+last.id : null};
+    return {...this.health(),symbol,frame,state:state ? snapshot(JSON.parse(state.data)) : null,
+      stateVersion:state?.version??null,sharedBybitContext:shared,knownConflict,...page};
   }
 
   marketContext(symbol,at) {
@@ -203,8 +296,9 @@ export class FusionShadow {
     if (this.status !== 'ACTIVE') return 0;
     try {
       // Reserve disk for the primary collector. Recheck it on each scheduled shadow batch.
-      this.throttle=this.db.size()>=this.cfg.diskMB*1048576*.85 ? 'DISK_HEADROOM' :
-        process.memoryUsage().rss>=384*1048576 ? 'RSS_HEADROOM' : null;
+      const disk=statfsSync(this.db.path);
+      this.throttle=this.db.size()>=this.physicalBudget || disk.bavail*disk.bsize<200*MiB ? 'DISK_HEADROOM' :
+        process.memoryUsage().rss>=384*MiB ? 'RSS_HEADROOM' : null;
       if (this.throttle) return 0;
       const i = this.db.meta('instrument:'+symbol);
       if (!(i?.tick>0)) return 0;
@@ -214,7 +308,7 @@ export class FusionShadow {
       for (let n=0;n<TF.length;n++) {
         processed += this.processFrame(symbol,TF[frame],cutoff,now,i);
         frame=(frame+1)%TF.length;
-        if (this.status !== 'ACTIVE' || performance.now()-start>12) break;
+        if (this.status !== 'ACTIVE' || this.throttle || performance.now()-start>12) break;
       }
       this.nextFrame.set(symbol,frame);
       return processed;
@@ -226,14 +320,14 @@ export class FusionShadow {
 
   processFrame(symbol,t,cutoff,now,inst) {
     const width=ms(t), db=this.db, start=this.run.capture_from;
-    const cursor = db.get('SELECT last FROM fusion_shadow_state WHERE version=? AND symbol=? AND frame=?',ENGINE,symbol,t);
+    const cursor = db.get(`SELECT last,data,length(CAST(data AS BLOB)) bytes
+      FROM fusion_shadow_state WHERE version=? AND symbol=? AND frame=?`,ENGINE,symbol,t);
     const warm = t === '1' ? SHADOW_SETTINGS.warmupBars.minute : FRAME_LOOKBACK;
     const last = cursor?.last ?? Math.floor(start/width)*width-(warm+1)*width;
     const bars = db.all('SELECT * FROM candles WHERE s=? AND t=? AND ts>? AND ts<=? ORDER BY ts LIMIT 12',
       symbol,t,last,cutoff-width);
     if (!bars.length) return 0;
-    const prior = cursor && db.get('SELECT data FROM fusion_shadow_state WHERE version=? AND symbol=? AND frame=?',ENGINE,symbol,t);
-    let state = prior ? JSON.parse(prior.data) : initial(t);
+    let state = cursor ? JSON.parse(cursor.data) : initial(t);
     const pending = [];
     const recentConflict = cursor && db.get(`SELECT ts FROM candle_conflicts
       WHERE s=? AND t=? AND ts BETWEEN ? AND ? AND firstSeen>? AND firstSeen<=? LIMIT 1`,
@@ -251,15 +345,31 @@ export class FusionShadow {
       // Give shared finalization time to catch up. Old missing minutes remain explicitly unavailable.
       if (!this.cfg.demo && state.exhaustion && at>=start && now<at+3*MIN && (watermark ?? -1)<at-MIN) break;
       const bad = !validBar(b,t) || db.get('SELECT ts FROM candle_conflicts WHERE s=? AND t=? AND ts=?',symbol,t,b.ts);
+      const capture=b.ts>=start && (!cursor || b.ts>cursor.last);
+      const emissions=new Map();
+      let prior=null, tape=null, profiles=null;
       const emit = (family,stage,fields,provenance) => {
-        if (b.ts<start) return;
-        const id=createHash('sha256').update(JSON.stringify([ENGINE,symbol,t,at,family,stage,fields.scope,
-          fields.side,fields.originAt,fields.referenceAt,fields.lo,fields.hi])).digest('hex').slice(0,32);
-        pending.push({id,at,open:b.ts,data:JSON.stringify({...fields,family,stage,engine:ENGINE,
-          settingsId:SETTINGS_ID,provenance,candleSource:b.source})});
+        if (!capture) return;
+        const selection=retention(family,stage,fields,at,width);
+        if (!selection) return;
+        const id=observationId(symbol,t,at,family,stage,fields);
+        const payload=JSON.stringify([family,stage,fields,provenance,selection]);
+        const distinct=emissions.has(id)&&emissions.get(id).payload!==payload ?
+          createHash('sha256').update(id+payload).digest('hex').slice(0,32) : id;
+        emissions.set(distinct,{id:distinct,family,stage,originAt:fields.originAt,side:fields.side,
+          category:family+'.'+stage,payload});
       };
-      const structureEmit = (f,z,d)=>emit(f,z,d,'BYBIT_CLOSED_OHLC');
+      const structureEmit = (f,z,d)=>{
+        if (z==='retired'&&(f==='FVG'||f==='order_block')) {
+          const old=state.structure.zones.find(p=>p.family===f&&p.originAt===d.originAt&&p.confirmedAt===d.referenceAt);
+          emit(f,z,{...d,qualified:old?.qualified,mitigation:old?.mitigation},'BYBIT_CLOSED_OHLC');
+        } else if (f==='sr_band'&&z==='close_break') {
+          const band=state.structure.sr.find(p=>p.scope===d.scope&&p.originAt===d.originAt&&p.confirmedAt===d.referenceAt&&p.side===d.side);
+          emit(f,z,{...d,priorSweepAt:band?.lastSweep??null},'BYBIT_CLOSED_OHLC');
+        } else emit(f,z,d,'BYBIT_CLOSED_OHLC');
+      };
       if (!n && recentConflict) {
+        if (capture) interrupted(state,emit);
         state=initial(t);
         state.quarantine=recentConflict.ts;
         state.checkedAt=now;
@@ -268,6 +378,7 @@ export class FusionShadow {
       if (!n && !recentConflict && state.exhaustion && (closedMinuteConflict ||
           (Number.isFinite(late) && late!==state.checkedLate && late>=last-100*width && late<last+width))) {
         const resetAt=closedMinuteConflict?.ts ?? late;
+        if (capture) interrupted(state,emit);
         if (state.flow) state.flow=flowState();
         if (state.local) state.local=localState();
         state.exhaustion=exhaustionState();
@@ -275,16 +386,17 @@ export class FusionShadow {
       }
       state.checkedLate=late;
       if (bad) {
+        if (capture) interrupted(state,emit);
         state=initial(t);
         state.quarantine=b.ts;
         state.checkedAt=now;
         structureEmit('source','candle_quarantined',{originAt:b.ts,side:0,reason:'Invalid or conflicting closed candle'});
       } else {
-        const tape = state.exhaustion && (late>=b.ts && late<at ?
+        tape = state.exhaustion && (late>=b.ts && late<at ?
           {coverage:'UNAVAILABLE',reason:'late_trade_reported',footprint:'UNAVAILABLE',minuteCount:null} :
           aggregateFlow(db,symbol,b,width,inst.step,!!state.flow));
         if (state.flow) {
-          const profiles=profileRefs(db,symbol,b.ts);
+          profiles=profileRefs(db,symbol,b.ts);
           const refs=flowReferences(state.structure,profiles,b,state.flow.close);
           const flowEmit=(f,z,d)=>emit(f,z,d,
             f==='auction' ? 'BYBIT_RC1_COMPLETED_VALUE_AREA' :
@@ -293,39 +405,93 @@ export class FusionShadow {
           let history;
           const loadHistory=(count)=>history ??= this.priorFlow(symbol,t,b.ts,width,inst.step,count,late);
           localClose(state.local,b,width,inst.tick,tape,state.structure,profiles,loadHistory,flowEmit);
+          const previous=capture ? {last:state.flow.last,traps:{...state.flow.traps},auction:state.flow.auction} : null;
           flowClose(state.flow,b,width,t,inst.tick,tape,refs,flowEmit);
+          if (previous) flowLifecycle(previous,state.flow,b,width,flowEmit,emissions);
         }
         if (state.exhaustion) {
           exhaustionClose(state.exhaustion,b,width,inst.tick,tape,(f,z,d)=>emit(f,z,
             {...d,chartFrames:exhaustionFrames[t],coverage:tape.coverage},'BYBIT_RECONCILED_AGGRESSION'));
           state.exhaustion.coverage={status:tape.coverage,reason:tape.reason ?? null,minuteCount:tape.minuteCount};
         }
+        if (capture) prior=priorContext(state,b,width);
         structureClose(state.structure,b,width,inst.tick,structureEmit);
+      }
+      if (capture) {
+        const previousOpen=n ? bars[n-1].ts : cursor?.last;
+        if (controlAt(at,width,symbol)) emit('control','time_sample',{originAt:b.ts,priorObservations:emissions.size,
+          candleQuality:bad?'QUARANTINED':'CLOSED'},'BYBIT_DETERMINISTIC_TIME_SAMPLE');
+        pending.push({at,open:b.ts,previousOpen,emissions,context:emissions.size ? ()=>encode(evidenceContext(
+          b,at,prior,tape,profiles,this.marketContext(symbol,at),inst)) : null});
       }
       n++;
       if (performance.now()-started>8) break;
     }
     if (!n) return 0;
-    // Bound append-only storage without pruning existing evidence. Budget and cursor commit with events.
-    this.db.tx(()=>{
-      const run = db.get('SELECT budget_used,budget_stop FROM fusion_shadow_runs WHERE version=?',ENGINE);
-      const cost = pending.reduce((v,e)=>v+Buffer.byteLength(e.data)+512,0);
-      if (run.budget_stop || run.budget_used+cost>this.budget) {
-        db.run('UPDATE fusion_shadow_runs SET budget_stop=1 WHERE version=?',ENGINE);
-        this.status='BUDGET_REACHED';
-        return;
-      }
-      let spent=0;
-      for (const e of pending) {
-        const row=db.run('INSERT OR IGNORE INTO fusion_shadow_events VALUES(?,?,?,?,?,?,?,?)',
-          ENGINE,symbol,t,e.at,e.id,now,e.open,e.data);
-        if (row.changes) spent+=Buffer.byteLength(e.data)+512;
-      }
-      db.run('UPDATE fusion_shadow_runs SET budget_used=budget_used+? WHERE version=?',spent,ENGINE);
-      db.run('INSERT OR REPLACE INTO fusion_shadow_state VALUES(?,?,?,?,?)',ENGINE,symbol,t,bars[n-1].ts,JSON.stringify(state));
-      this.run.budget_used=run.budget_used+spent;
+    const data=JSON.stringify(state);
+    const checkpointBytes=this.checkpointBytes-(cursor ? cursor.bytes+checkpointOverhead : 0)+
+      Buffer.byteLength(data)+checkpointOverhead;
+    if (checkpointBytes>this.checkpointBudget) {
+      this.throttle='CHECKPOINT_BUDGET';
+      return 0;
+    }
+    const result=db.tx(()=>{
+      const committed=db.get('SELECT last FROM fusion_shadow_state WHERE version=? AND symbol=? AND frame=?',ENGINE,symbol,t);
+      if (committed?.last!==cursor?.last) return null;
+      const next=this.persist(symbol,t,width,pending,now);
+      db.run('INSERT OR REPLACE INTO fusion_shadow_state VALUES(?,?,?,?,?)',ENGINE,symbol,t,bars[n-1].ts,data);
+      return next;
     });
-    return this.status==='ACTIVE' ? n : 0;
+    if (!result) return 0;
+    Object.assign(this.run,result);
+    this.checkpointBytes=checkpointBytes;
+    return n;
+  }
+
+  persist(symbol,frame,width,pending,now) {
+    const db=this.db;
+    const run=db.get('SELECT budget_used,budget_stop FROM fusion_shadow_runs WHERE version=?',ENGINE);
+    let used=run.budget_used, stopped=run.budget_stop;
+    let gap=db.get('SELECT from_at FROM fusion_shadow_gaps WHERE symbol=? AND frame=? AND resumed_at IS NULL',symbol,frame);
+    for (const {at,open,previousOpen,emissions,context} of pending) {
+      if (previousOpen!=null && open>previousOpen+width) {
+        db.run('INSERT OR IGNORE INTO fusion_shadow_gaps VALUES(?,?,?,?,?,?,?,?)',
+          symbol,frame,'SOURCE_CANDLE_GAP',previousOpen+2*width,open,now,at,0);
+      }
+      let cost=0, packed=null, events=[];
+      if (emissions.size && (!stopped || this.budget>stopped)) {
+        packed=context();
+        events=[...emissions.values()].map(e=>({...e,data:encodeJSON(e.payload)}));
+        cost=contextCost(packed)+events.reduce((total,event)=>total+eventCost(event),0);
+      }
+      if (emissions.size && (!cost || used+cost>this.budget)) {
+        if (!gap) {
+          db.run('INSERT INTO fusion_shadow_gaps VALUES(?,?,?,?,?,?,NULL,0)',symbol,frame,'JOURNAL_BUDGET',at,at,now);
+          gap={from_at:at};
+        }
+        stopped=Math.max(stopped,this.budget,1);
+      } else if (cost) {
+        if (gap) {
+          db.run(`UPDATE fusion_shadow_gaps SET resumed_at=? WHERE symbol=? AND frame=?
+            AND reason='JOURNAL_BUDGET' AND from_at=?`,at,symbol,frame,gap.from_at);
+          gap=null;
+        }
+        db.run('INSERT INTO fusion_shadow_context VALUES(?,?,?,?)',symbol,frame,open,packed);
+        account(db,'@context',1,packed.length,contextCost(packed));
+        for (const e of events) {
+          db.run('INSERT INTO fusion_shadow_events VALUES(?,?,?,?,?,?,?,?)',ENGINE,symbol,frame,at,e.id,now,open,e.data);
+          account(db,e.category,1,e.data.length,eventCost(e));
+        }
+        used+=cost;
+        stopped=0;
+      }
+      if (gap) db.run(`UPDATE fusion_shadow_gaps SET through_at=?,dropped=dropped+? WHERE symbol=? AND frame=?
+        AND reason='JOURNAL_BUDGET' AND from_at=?`,at,emissions.size,symbol,frame,gap.from_at);
+    }
+    if (used!==run.budget_used || stopped!==run.budget_stop) {
+      db.run('UPDATE fusion_shadow_runs SET budget_used=?,budget_stop=? WHERE version=?',used,stopped,ENGINE);
+    }
+    return {budget_used:used,budget_stop:stopped};
   }
 
   priorFlow(symbol,t,ts,width,step,count,late) {
